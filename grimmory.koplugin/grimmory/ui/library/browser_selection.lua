@@ -155,11 +155,7 @@ function LibraryBrowser:downloadSelected(screen)
     end
 
     if self.is_sync_running() then
-        self.dialog_manager:notify(_("A sync is running. Please try again when it has finished."), 3)
-        return
-    end
-    if self.batch_running then
-        self.dialog_manager:notify(_("Books are being downloaded. Please wait until they are done."), 3)
+        self.dialog_manager:notify(_("A sync or download is running. Please try again when it has finished."), 3)
         return
     end
 
@@ -171,10 +167,10 @@ function LibraryBrowser:downloadSelected(screen)
     screen.selection = nil
     screen.batch = { index = 1, total = #books, title = books[1].title }
     screen.download_fraction = 0
-    self.batch_running = true
     self:show()
 
     self.executor:background(function(run)
+        self.set_downloading(true)
         local run_ok, ok, results = pcall(run, function(report)
             local results = {}
             for index, book in ipairs(books) do
@@ -211,7 +207,7 @@ function LibraryBrowser:downloadSelected(screen)
             self:updateDownloadProgress(screen)
         end)
 
-        self.batch_running = false
+        self.set_downloading(false)
         screen.batch = nil
         self.download_widgets = nil
 

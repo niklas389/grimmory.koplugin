@@ -8,6 +8,8 @@ local PluginMetadata = require("grimmory/plugin_metadata")
 local GrimmoryDateTime = require("grimmory/datetime")
 local GrimmoryLogger = require("grimmory/logger")
 local HttpClient = require("grimmory/http_client")
+local PartialFile = require("grimmory/partial_file")
+local ServerErrors = require("grimmory/server_errors")
 
 local logger = GrimmoryLogger:new()
 
@@ -594,13 +596,13 @@ function GrimmoryAPI:getServerVersion()
     return ok, from_json_string(body["current"])
 end
 
----@return boolean ok
----@return Book[] | string page_books
----@return number total_count
 -- Books per page of the book list (the server's default is smaller; fewer
 -- pages are fewer requests in every sync)
 local BOOK_PAGE_SIZE = 100
 
+---@return boolean ok
+---@return Book[] | string page_books
+---@return number total_count
 function GrimmoryAPI:getBooksPage(page_number)
     local ok, _, body = self:request(
         "GET",
@@ -692,7 +694,10 @@ end
 function GrimmoryAPI:downloadBook(book_id, destination_path, on_progress, size_kb)
     local path = "/api/v1/books/" .. tonumber(book_id) .. "/download"
 
-    local destination_file, file_error = io.open(destination_path, "wb")
+    -- Under another name until it is complete: a download that is stopped
+    -- must not look like the book
+    local partial_path = destination_path .. PartialFile.SUFFIX
+    local destination_file, file_error = io.open(partial_path, "wb")
     if not destination_file then
         return false, file_error or "Unknown error opening file"
     end
@@ -725,13 +730,19 @@ function GrimmoryAPI:downloadBook(book_id, destination_path, on_progress, size_k
     pcall(io.close, destination_file)
 
     if not ok then
-        os.remove(destination_path)
+        os.remove(partial_path)
 
         if not message then
             message = "HTTP Error: " .. tostring(code)
         end
 
         return false, message
+    end
+
+    local renamed, rename_error = os.rename(partial_path, destination_path)
+    if not renamed then
+        os.remove(partial_path)
+        return false, rename_error or "Could not rename the downloaded file"
     end
 
     return true, destination_path
@@ -884,25 +895,6 @@ function GrimmoryAPI:getKoreaderCredentials()
     return true, from_json_string(body["username"]), from_json_string(body["password"])
 end
 
-function GrimmoryAPI:setKoreaderCredentials(auth_key, auth_secret)
-    local request = {
-        username = auth_key,
-        password = auth_secret,
-    }
-
-    local ok, _, body = self:request(
-        "PUT",
-        "/api/v1/koreader-users/me",
-        request
-    )
-
-    if not ok or not body then
-        return false
-    end
-
-    return true
-end
-
 function GrimmoryAPI:pushReadingProgress(
     username,
     auth_key,
@@ -934,12 +926,8 @@ function GrimmoryAPI:pushReadingProgress(
         headers
     )
 
-    if not ok and type(body) == "string" and body:lower():find("not found for hash", 1, true) then
-        code = 404
-    end
-
     if not ok then
-        if code == 404 then
+        if ServerErrors.isBookNotFound(body) then
             -- "Book not found for hash": not a Grimmory book
             logger:info("Book not in Grimmory, progress not pushed:", book_md5, "-", body)
         else
@@ -1033,6 +1021,9 @@ end
 ---@param color string
 ---@param style string
 ---@param note string | nil
+---@return boolean ok
+---@return table | string | nil body The created annotation, or the error
+---@return number code HTTP status
 function GrimmoryAPI:createAnnotation(
     book_id,
     cfi,
@@ -1052,21 +1043,22 @@ function GrimmoryAPI:createAnnotation(
         note = note,
     }
 
-    local ok, _, body = self:request(
+    local ok, code, body = self:request(
         "POST",
         "/api/v1/annotations",
         request
     )
 
     if not ok then
-        logger:err("Unable to push annotation", body)
-        return false, nil
+        logger:err("Unable to push annotation", code, body)
     end
 
-    return ok, body
+    return ok, body, code
 end
 
 ---@param annotation_id number
+---@return boolean ok Deleted (or not there any more)
+---@return number code HTTP status
 function GrimmoryAPI:deleteAnnotation(
     annotation_id
 )
@@ -1076,12 +1068,11 @@ function GrimmoryAPI:deleteAnnotation(
     )
 
     if not ok and code ~= 404 then
-        logger:err("Unable to delete annotation", body)
-        return false
+        logger:err("Unable to delete annotation", code, body)
+        return false, code
     end
 
-    return true
-
+    return true, code
 end
 
 ---@param annotation_id number
@@ -1145,18 +1136,6 @@ local function build_query(params)
     return "?" .. table.concat(parts, "&")
 end
 
-local function parse_string_list(value)
-    local list = {}
-    if type(value) == "table" then
-        for _, entry in ipairs(value) do
-            if type(entry) == "string" then
-                table.insert(list, entry)
-            end
-        end
-    end
-    return list
-end
-
 ---@return LibraryBook
 local function parse_app_book(raw)
     local read_status = from_json_string(json_null_to_nil(raw.readStatus))
@@ -1165,7 +1144,7 @@ local function parse_app_book(raw)
     return {
         id = from_json_number(raw.id),
         title = from_json_string(json_null_to_nil(raw.title), ""),
-        authors = parse_string_list(raw.authors),
+        authors = string_list(raw.authors),
         series_name = from_json_string(json_null_to_nil(raw.seriesName)),
         series_number = from_json_number(json_null_to_nil(raw.seriesNumber)),
         library_id = from_json_number(json_null_to_nil(raw.libraryId)),
@@ -1187,7 +1166,7 @@ local function parse_app_series(raw)
     return {
         name = from_json_string(json_null_to_nil(raw.seriesName), ""),
         book_count = from_json_number(json_null_to_nil(raw.bookCount), 0),
-        authors = parse_string_list(raw.authors),
+        authors = string_list(raw.authors),
         cover_book_id = type(cover_book) == "table" and from_json_number(json_null_to_nil(cover_book.bookId)) or nil,
         cover_updated_on = type(cover_book) == "table"
             and from_json_string(json_null_to_nil(cover_book.coverUpdatedOn)) or nil,

@@ -5,6 +5,7 @@ GrimmorySynchronize (grimmory/synchronize.lua).
 --]]
 
 local GrimmoryLogger = require("grimmory/logger")
+local ServerErrors = require("grimmory/server_errors")
 local SyncEvents = require("grimmory/sync/events")
 
 local logger = GrimmoryLogger:new()
@@ -41,9 +42,9 @@ function GrimmorySynchronize:pushBookProgress(book_id, callback)
     end
 
     logger:info("Synchronizing reading progress for:", book_id, ";", last_synced_at, "->", progress.end_time)
-    local ok, _, code = self.reading_progress_manager:pushRemoteProgress(progress)
+    local ok, push_error = self.reading_progress_manager:pushRemoteProgress(progress)
 
-    if not ok and code == 404 then
+    if not ok and ServerErrors.isBookNotFound(push_error) then
         -- Grimmory does not have this file (e.g. a book only on the device):
         -- nothing to send, and no failure to retry with every sync
         logger:info("Book not in Grimmory, reading progress not sent:", progress.book_path)
@@ -68,13 +69,31 @@ function GrimmorySynchronize:pushBookProgress(book_id, callback)
     end
 end
 
----@param book_id integer
----@param callback function
---- Whether Grimmory answered that the linked book does not exist (any more)
-local function isBookGone(code, body)
-    return code == 404 or (type(body) == "string" and body:lower():find("book not found", 1, true) ~= nil)
+--- The linked Grimmory book is gone (deleted, or replaced by a new upload
+--- with a new ID).  Link the file to the Grimmory book of another record of
+--- it (downloaded again since), or to none.
+---@param gone_id integer
+---@return integer | nil new_id
+function GrimmorySynchronize:relinkGoneBook(book_id, book_path, gone_id)
+    local new_id = self.repository:findOtherGrimmoryIdForPath(book_id, book_path, gone_id)
+
+    logger:info("Book gone from Grimmory:", book_path, gone_id, "->", new_id or "no longer linked")
+    self.repository:setGrimmoryId(book_id, new_id)
+
+    -- Its highlights went with it: send them again if it is linked again
+    -- (not in the way of the sessions, should the file be unreadable)
+    local ok, forget_error = pcall(function()
+        self.doc_metadata:forgetAnnotationIdsOfOtherBook(book_path, nil)
+    end)
+    if not ok then
+        logger:err("Could not reset the highlights of:", book_path, "-", forget_error)
+    end
+
+    return new_id
 end
 
+---@param book_id integer
+---@param callback function
 ---@param is_retry boolean | nil Sent again after the book was linked to its new Grimmory ID
 function GrimmorySynchronize:pushBookSessions(book_id, callback, is_retry)
     if not self.settings:getSyncReadingSessions() then
@@ -133,7 +152,7 @@ function GrimmorySynchronize:pushBookSessions(book_id, callback, is_retry)
                 session.end_page
             )
 
-            local ok, body, code = self.api:recordSession(
+            local ok, body = self.api:recordSession(
                 session.grimmory_id,
                 session.start_time,
                 session.end_time,
@@ -153,24 +172,16 @@ function GrimmorySynchronize:pushBookSessions(book_id, callback, is_retry)
                 })
 
                 self.repository:updateBookSyncTimestamp(book_id, "sessions", session.end_time)
-            elseif not is_retry and isBookGone(code, body) then
-                -- The linked Grimmory book is gone (deleted, or replaced by a
-                -- new upload with a new ID).  A copy of the same file linked
-                -- to the current book (downloaded again) takes its sessions.
-                local new_id = self.repository:findOtherGrimmoryIdForPath(
-                    book_id, session.book_path, session.grimmory_id)
-                if new_id then
-                    logger:info("Book replaced in Grimmory, sessions go to its new ID:",
-                        session.book_path, session.grimmory_id, "->", new_id)
-                    self.repository:setGrimmoryId(book_id, new_id)
+            elseif not is_retry and ServerErrors.isBookNotFound(body) then
+                -- A copy of the same file linked to the current book
+                -- (downloaded again) takes the sessions
+                if self:relinkGoneBook(book_id, session.book_path, session.grimmory_id) then
                     return self:pushBookSessions(book_id, callback, true)
                 end
 
-                -- Nowhere to record them: drop them, and the link, instead
-                -- of failing with every sync
-                logger:info("Book no longer in Grimmory, its sessions are dropped:",
-                    session.book_path, session.grimmory_id)
-                self.repository:setGrimmoryId(book_id, nil)
+                -- Nowhere to record them: drop them instead of failing with
+                -- every sync
+                logger:info("Reading sessions dropped:", session.book_path)
                 self.repository:updateBookSyncTimestamp(book_id, "sessions", sessions[#sessions].end_time)
                 callback({
                     state = "sessions-dropped",
@@ -195,45 +206,107 @@ function GrimmorySynchronize:pushBookSessions(book_id, callback, is_retry)
     end
 end
 
----@param book_path string
----@param book_grimmory_id integer
----@return { sent: integer, deleted: integer, failed: integer } counts
-function GrimmorySynchronize:pushBookAnnotations(book_path, book_grimmory_id)
-    local counts = { sent = 0, deleted = 0, failed = 0 }
-    local local_annotations = self.reading_annotations:getAnnotations(book_path)
+--- Delete the changed and removed highlights on the server (changed ones are
+--- sent again as new ones).
+---@return { [string]: boolean } deleted Grimmory IDs that are gone there now
+---@return integer failed Not deleted, to be tried again
+function GrimmorySynchronize:deleteModifiedAnnotations(book_path)
+    local deleted = {}
+    local failed = 0
 
-    local modified_grimmory_annotations = self.doc_metadata:getModifiedGrimmoryAnnotations(book_path)
-
-    local is_modified_by_id = {}
-    for _, modified_id in ipairs(modified_grimmory_annotations) do
-        is_modified_by_id[tostring(modified_id)] = true
-
-        logger:dbg("Deleting annotation frim Grimmory:", book_path, "-", modified_id)
-        self.api:deleteAnnotation(modified_id)
-
-        -- Even if the delete fails - which it does today with a 5xx instead of 404 - we
-        -- should continue to remove the annotation and assume it's just gone.
-        --
-        -- Once this bug (grimmory-tools/grimmory#1858) is fixed we can add the check
-        -- back in for the `ok` of `deleteAnnotation` calls.
-        self.doc_metadata:removeModifiedGrimmoryAnnotation(book_path, modified_id)
-        counts.deleted = counts.deleted + 1
+    -- (A copy: the list changes meanwhile)
+    local modified_ids = {}
+    for _, modified_id in ipairs(self.doc_metadata:getModifiedGrimmoryAnnotations(book_path)) do
+        table.insert(modified_ids, modified_id)
     end
 
-    ---@type { [integer]: integer }
-    local created_ids_by_local_index = {}
-    local created_any = false
+    for _, modified_id in ipairs(modified_ids) do
+        logger:dbg("Deleting annotation from Grimmory:", book_path, "-", modified_id)
+        local ok, code = self.api:deleteAnnotation(modified_id)
 
-    for _, annotation in ipairs(local_annotations) do
-        if annotation.id ~= nil and is_modified_by_id[tostring(annotation.id)] then
-            annotation.id = nil
+        if ok or not ServerErrors.isTemporary(code) then
+            -- Other errors count as deleted, too: older servers answer 5xx
+            -- instead of 404 for one that is gone (grimmory-tools/grimmory#1858)
+            deleted[tostring(modified_id)] = true
+        else
+            failed = failed + 1
         end
+    end
 
+    if next(deleted) == nil then
+        return deleted, failed
+    end
+
+    -- Changed ones are new from now on, whatever happens to this sync: with
+    -- the old ID they would never be sent again, and be removed from the
+    -- device by the next one (as deleted in Grimmory)
+    local annotations = self.doc_metadata:getAnnotations(book_path)
+    local changed = false
+    for _, annotation in ipairs(annotations) do
+        if annotation.grimmory_id ~= nil and deleted[tostring(annotation.grimmory_id)] then
+            annotation.grimmory_id = nil
+            changed = true
+        end
+    end
+    if changed then
+        self.doc_metadata:setAnnotations(book_path, annotations)
+    end
+    for _, modified_id in ipairs(modified_ids) do
+        if deleted[tostring(modified_id)] then
+            self.doc_metadata:removeModifiedGrimmoryAnnotation(book_path, modified_id)
+        end
+    end
+
+    return deleted, failed
+end
+
+--- A highlight Grimmory already has at the same place (e.g. sent before,
+--- but the answer got lost): take over its ID, and send how it looks now.
+---@return integer | nil remote_id
+function GrimmorySynchronize:adoptExistingAnnotation(book_grimmory_id, annotation)
+    local ok, remote_annotations = self.api:getAnnotations(book_grimmory_id)
+    if not ok then
+        return nil
+    end
+
+    for _, remote in ipairs(remote_annotations) do
+        if remote.cfi == annotation.cfi then
+            if not self.api:updateAnnotation(remote.id, annotation.color, annotation.style, annotation.note) then
+                return nil
+            end
+            return remote.id
+        end
+    end
+
+    return nil
+end
+
+---@param book_path string
+---@param book_grimmory_id integer
+---@return { sent: integer, deleted: integer, failed: integer, refused: integer, book_gone: boolean } counts
+---  failed: to be tried again; refused: Grimmory does not take them (e.g. too long);
+---  book_gone: Grimmory does not have the book any more, nothing was sent
+function GrimmorySynchronize:pushBookAnnotations(book_path, book_grimmory_id)
+    local counts = { sent = 0, deleted = 0, failed = 0, refused = 0, book_gone = false }
+
+    self.doc_metadata:forgetAnnotationIdsOfOtherBook(book_path, book_grimmory_id)
+
+    local deleted, delete_failed = self:deleteModifiedAnnotations(book_path)
+    for _ in pairs(deleted) do
+        counts.deleted = counts.deleted + 1
+    end
+    counts.failed = delete_failed
+
+    ---@type { [integer]: integer }
+    local remote_ids_by_local_index = {}
+
+    -- (Read after the deletion: changed ones have no ID now)
+    for _, annotation in ipairs(self.reading_annotations:getAnnotations(book_path)) do
         if annotation.id == nil and annotation.cfi == nil then
             logger:warn("Skipping annotation without CFI:", book_path)
         elseif annotation.id == nil then
             -- This is a "new" annotation.
-            local create_ok, remote_annotation = self.api:createAnnotation(
+            local create_ok, created, code = self.api:createAnnotation(
                 book_grimmory_id,
                 annotation.cfi,
                 annotation.chapter,
@@ -243,34 +316,45 @@ function GrimmorySynchronize:pushBookAnnotations(book_path, book_grimmory_id)
                 annotation.note
             )
 
+            local remote_id = nil
             if create_ok then
-                logger:dbg("Created annotation for book:", book_path)
-                counts.sent = counts.sent + 1
+                remote_id = type(created) == "table" and tonumber(created.id) or nil
+            elseif code == 409 then
+                remote_id = self:adoptExistingAnnotation(book_grimmory_id, annotation)
+            elseif ServerErrors.isBookNotFound(created) then
+                counts.book_gone = true
+                break
+            end
 
-                local remote_id = type(remote_annotation) == "table" and tonumber(remote_annotation.id) or nil
+            if create_ok or remote_id then
+                logger:dbg("Sent annotation for book:", book_path)
+                counts.sent = counts.sent + 1
                 if remote_id and annotation.local_index then
-                    created_ids_by_local_index[annotation.local_index] = remote_id
-                    created_any = true
+                    remote_ids_by_local_index[annotation.local_index] = remote_id
                 end
+            elseif code == 400 then
+                logger:err("Annotation refused by Grimmory:", book_path, "-", created)
+                counts.refused = counts.refused + 1
             else
-                logger:err("Failed to push annotation", remote_annotation)
+                logger:err("Failed to push annotation:", book_path, "-", created)
                 counts.failed = counts.failed + 1
             end
         end
     end
 
-    if created_any then
+    if next(remote_ids_by_local_index) ~= nil then
         -- Link the local annotations to what was just created, so they are
         -- matched by ID (not only by position) and never pushed twice.
         local doc_annotations = self.doc_metadata:getAnnotations(book_path)
 
-        for local_index, remote_id in pairs(created_ids_by_local_index) do
+        for local_index, remote_id in pairs(remote_ids_by_local_index) do
             if doc_annotations[local_index] ~= nil then
                 doc_annotations[local_index].grimmory_id = remote_id
             end
         end
 
         self.doc_metadata:setAnnotations(book_path, doc_annotations)
+        self.doc_metadata:setAnnotationsBook(book_path, book_grimmory_id)
     end
 
     return counts
@@ -278,21 +362,57 @@ end
 
 ---@param book_path string
 ---@param book_grimmory_id integer
----@return { added: integer, updated: integer, removed: integer } | nil counts
-function GrimmorySynchronize:pullBookAnnotations(book_path, book_grimmory_id)
+---@return { added: integer, updated: integer, removed: integer } | nil counts nil: not applied
+---@return boolean | nil failed They could not be loaded or must not be applied (yet)
+---@param book_exists boolean | nil Grimmory was asked: it has the book
+function GrimmorySynchronize:pullBookAnnotations(book_path, book_grimmory_id, book_exists)
+    if #self.doc_metadata:getModifiedGrimmoryAnnotations(book_path) > 0 then
+        -- Changes not sent yet (no connection): the server's older state
+        -- would undo them, and bring deleted highlights back
+        logger:warn("Changed highlights not sent yet, not pulling:", book_path)
+        return nil, true
+    end
+
     local annotations_ok, annotations = self.api:getAnnotations(book_grimmory_id)
 
     if not annotations_ok or annotations == nil then
         logger:err("Failed pulling annotations from Grimmory:", book_grimmory_id)
-        return
+        return nil, true
+    end
+
+    local remote_ids = {}
+    for _, annotation in ipairs(annotations) do
+        remote_ids[tostring(annotation.id)] = true
+    end
+    local has_ids, has_common_ids = false, false
+    for _, annotation in ipairs(self.doc_metadata:getAnnotations(book_path)) do
+        if annotation.grimmory_id ~= nil then
+            has_ids = true
+            has_common_ids = has_common_ids or remote_ids[tostring(annotation.grimmory_id)] == true
+        end
+    end
+
+    if has_ids and #annotations == 0 and not book_exists then
+        -- The server answers the same for a book it does not have (any
+        -- more): not a reason to remove the highlights here
+        logger:warn("No highlights in Grimmory, but unknown whether it has the book:", book_path)
+        return nil, true
+    end
+
+    if has_ids and not has_common_ids and self.doc_metadata:getAnnotationsBook(book_path) == nil then
+        -- Linked by an older version, and Grimmory knows none of them: they
+        -- probably belong to the book this one replaced.  Keep them (the
+        -- next sync sends them) rather than removing them all.
+        self.doc_metadata:forgetAnnotationIdsOfOtherBook(book_path, nil)
     end
 
     logger:dbg("Writing annotations to:", book_path)
 
-    return self.reading_annotations:applyAnnotations(
-        book_path,
-        annotations
-    )
+    local counts = self.reading_annotations:applyAnnotations(book_path, annotations)
+    if counts and #annotations > 0 then
+        self.doc_metadata:setAnnotationsBook(book_path, book_grimmory_id)
+    end
+    return counts
 end
 
 ---@param book_id integer
@@ -314,7 +434,12 @@ function GrimmorySynchronize:pushAllPendingBookMetadata(callback)
         end
 
         stage(callback, "push", index, #book_ids)
-        pcall(self.pushBookMetadata, self, book_id, callback)
+        local ok, push_error = pcall(self.pushBookMetadata, self, book_id, callback)
+        if not ok then
+            -- Counts as failed (so it is tried again), like an answer that is one
+            logger:err("Reading progress not sent:", book_id, "-", push_error)
+            callback({ state = "progress-failed" })
+        end
 
         callback({
             state = "book-push-metadata",
@@ -322,7 +447,6 @@ function GrimmorySynchronize:pushAllPendingBookMetadata(callback)
             pushed_books = index,
             total_books = #book_ids,
         })
-
     end
 end
 
@@ -359,17 +483,26 @@ end
 --- Push the highlights of one book (new, changed and deleted ones).
 ---@return boolean done Nothing is left to push (also: not a Grimmory book)
 function GrimmorySynchronize:pushPendingAnnotations(book_path)
-    local _, _, grimmory_id = self.repository:upsertBook(book_path)
-    if grimmory_id == nil then
-        grimmory_id = self:associateBook(book_path)
-    end
-    if grimmory_id == nil then
-        logger:info("Not a Grimmory book, no highlights to push:", book_path)
-        return true
+    local _, book_id, grimmory_id = self.repository:upsertBook(book_path)
+
+    for _ = 1, 2 do
+        if grimmory_id == nil then
+            grimmory_id = self:associateBook(book_path)
+        end
+        if grimmory_id == nil then
+            logger:info("Not a Grimmory book, no highlights to push:", book_path)
+            return true
+        end
+
+        local counts = self:pushBookAnnotations(book_path, grimmory_id)
+        if not counts.book_gone then
+            return counts.failed == 0
+        end
+        -- Once more, with the book that replaced it (if there is one)
+        grimmory_id = self:relinkGoneBook(book_id, book_path, grimmory_id)
     end
 
-    local counts = self:pushBookAnnotations(book_path, grimmory_id)
-    return counts.failed == 0
+    return false
 end
 
 --- Push what earlier syncs could not send: per book its reading progress

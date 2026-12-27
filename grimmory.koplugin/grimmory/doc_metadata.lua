@@ -276,21 +276,27 @@ function DocMetadata:getTitle(path)
     return self:getDocProps(path).title
 end
 
-function DocMetadata:getAuthor(path)
-    return self:getDocProps(path).authors
+--- Whether the file names an ISBN or ASIN, to find it in Grimmory
+function DocMetadata:hasIdentifier(path)
+    return self:getISBN(path) ~= nil or self:getASIN(path) ~= nil
+end
+
+--- "978-3-16-148410-0" and "9783161484100" are the same
+local function plain_isbn(isbn)
+    if type(isbn) ~= "string" then
+        return nil
+    end
+    isbn = isbn:gsub("[%s%-]", ""):upper()
+    return isbn ~= "" and isbn or nil
 end
 
 ---@param path string
 ---@param book Book
 function DocMetadata:isBook(path, book)
-    local isbn = self:getISBN(path)
+    local isbn = plain_isbn(self:getISBN(path))
     local asin = self:getASIN(path)
 
-    if isbn and isbn == book.metadata.isbn10 then
-        return true
-    end
-
-    if isbn and isbn == book.metadata.isbn13 then
+    if isbn and (isbn == plain_isbn(book.metadata.isbn10) or isbn == plain_isbn(book.metadata.isbn13)) then
         return true
     end
 
@@ -301,23 +307,6 @@ function DocMetadata:isBook(path, book)
     return false
 end
 
----@param path string
-function DocMetadata:clearProgress(path)
-    local settings = self:getDocSettings(path)
-
-    apply_dom_version(settings)
-
-    settings:delSetting("percent_finished")
-    settings:delSetting("last_xpointer")
-    settings:delSetting("last_page")
-
-    settings:flush()
-end
-
----@param path string
----@param percent number | nil
----@param xpointer string | nil
----@param page number | nil
 --- Forget what KOReader's file browser cached about a book (its status,
 --- progress): the sync changed it in another process.
 function DocMetadata.forgetCachedInfo(path)
@@ -352,6 +341,10 @@ function DocMetadata:markFinished(path)
     return true
 end
 
+---@param path string
+---@param percent number | nil
+---@param xpointer string | nil
+---@param page number | nil
 function DocMetadata:setProgress(path, percent, xpointer, page)
     local settings = self:getDocSettings(path)
 
@@ -399,6 +392,62 @@ function DocMetadata:setAnnotations(path, annotations)
     settings:saveSetting("annotations", annotations)
 
     settings:flush()
+end
+
+-- Doc setting: the Grimmory book the annotations' `grimmory_id`s belong to
+local ANNOTATIONS_BOOK = "grimmory_annotations_book_id"
+
+---@return integer | nil grimmory_id nil: not known (written by an older version)
+function DocMetadata:getAnnotationsBook(path)
+    return self:getDocSettings(path):readSetting(ANNOTATIONS_BOOK)
+end
+
+--- The annotations' Grimmory IDs are those of this Grimmory book
+---@param grimmory_id integer
+function DocMetadata:setAnnotationsBook(path, grimmory_id)
+    local settings = self:getDocSettings(path)
+
+    if settings:readSetting(ANNOTATIONS_BOOK) ~= grimmory_id then
+        settings:saveSetting(ANNOTATIONS_BOOK, grimmory_id)
+        settings:flush()
+    end
+end
+
+--- Make the annotations new ones (as if never sent to Grimmory) when their
+--- Grimmory IDs belong to another Grimmory book: the book was deleted, or
+--- replaced by a new upload.  With the old IDs they would count as deleted
+--- in Grimmory, and be removed from the device.
+---@param grimmory_id integer | nil The book they are to be synced with; nil: with none any more
+---@return boolean forgotten
+function DocMetadata:forgetAnnotationIdsOfOtherBook(path, grimmory_id)
+    local settings = self:getDocSettings(path)
+    local known_id = settings:readSetting(ANNOTATIONS_BOOK)
+
+    if grimmory_id ~= nil and (known_id == nil or known_id == grimmory_id) then
+        return false
+    end
+
+    local annotations = settings:readSetting("annotations") or {}
+    local forgotten = false
+    for _, annotation in ipairs(annotations) do
+        if annotation.grimmory_id ~= nil then
+            annotation.grimmory_id = nil
+            forgotten = true
+        end
+    end
+
+    if not forgotten and known_id == nil and settings:readSetting("modified_grimmory_annotations") == nil then
+        return false
+    end
+
+    logger:info("Highlights belong to another Grimmory book, sent again as new ones:", path, known_id, grimmory_id)
+    if forgotten then
+        settings:saveSetting("annotations", annotations)
+    end
+    settings:delSetting("modified_grimmory_annotations")
+    settings:delSetting(ANNOTATIONS_BOOK)
+    settings:flush()
+    return forgotten
 end
 
 ---@param book_path string

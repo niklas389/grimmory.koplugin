@@ -40,6 +40,9 @@ function Grimmory:onGrimmoryBrowseLibrary()
             is_sync_running = function()
                 return self.is_synchronizing or Shared.sync_in_progress
             end,
+            set_downloading = function(running)
+                Shared.sync_in_progress = running
+            end,
         }))
     end
 

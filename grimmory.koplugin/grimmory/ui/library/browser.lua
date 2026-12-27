@@ -39,7 +39,8 @@ local Screen = Device.screen
 ---  Connects in the background while the browser is already shown; nil when connected before opening
 ---@field reconnect function(on_ready: function(), on_failed: function(reason: string))
 ---@field is_connected function(): boolean
----@field is_sync_running function(): boolean
+---@field is_sync_running function(): boolean Also: a download of the browser
+---@field set_downloading function(running: boolean) Syncs wait while the browser downloads
 local LibraryBrowser = InputContainer:extend{
     name = "grimmory_library",
     covers_fullscreen = true,

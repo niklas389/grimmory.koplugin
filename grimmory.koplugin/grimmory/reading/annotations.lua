@@ -158,10 +158,6 @@ local function is_same_xpointer(a, b)
     return normalize_xpointer(a) == normalize_xpointer(b)
 end
 
----@param local_annotations table[]
----@param remote_annotations table[]
----@param unresolved_grimmory_ids? { [string]: boolean } remote annotations that exist
----       but could not be converted; local copies are kept untouched
 -- Fields taken over from Grimmory; a difference in one counts as a change
 local SYNCED_FIELDS = { "pos0", "pos1", "color", "drawer", "chapter", "text", "note" }
 
@@ -174,6 +170,10 @@ local function differs(a, b)
     return false
 end
 
+---@param local_annotations table[]
+---@param remote_annotations table[]
+---@param unresolved_grimmory_ids? { [string]: boolean } remote annotations that exist
+---       but could not be converted; local copies are kept untouched
 ---@return table[] annotations
 ---@return { added: integer, updated: integer, removed: integer } counts
 local function merge_annotations(local_annotations, remote_annotations, unresolved_grimmory_ids)

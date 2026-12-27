@@ -10,7 +10,8 @@ local GrimmoryExecutor = require("grimmory/executor")
 
 local Shared = {
     -- Whether a sync runs: tracked here so two instances can never run a
-    -- sync at the same time against the same database
+    -- sync at the same time against the same database.  Also set while the
+    -- library browser downloads books.
     sync_in_progress = false,
 }
 

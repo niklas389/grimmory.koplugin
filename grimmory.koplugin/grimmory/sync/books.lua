@@ -10,6 +10,7 @@ local util = require("util")
 
 local Fingerprint = require("grimmory/fingerprint")
 local GrimmoryLogger = require("grimmory/logger")
+local PartialFile = require("grimmory/partial_file")
 local SyncEvents = require("grimmory/sync/events")
 
 local logger = GrimmoryLogger:new()
@@ -48,6 +49,18 @@ function GrimmorySynchronize:getBookDownloadPath(book)
                 Fingerprint.partialMD5(local_book.book_path) == local_book.book_md5
             ) then
                 return local_book.book_path
+            end
+        end
+
+        -- The file changed on the device since (e.g. highlights written into
+        -- a PDF): still this book, unless it is known as another one
+        for _, local_book in ipairs(existing_books) do
+            if util.fileExists(local_book.book_path) then
+                local found_ok, _, other_id = self.repository:findBookByFile(
+                    local_book.book_path, Fingerprint.partialMD5(local_book.book_path))
+                if found_ok and (other_id == nil or other_id == book.id) then
+                    return local_book.book_path
+                end
             end
         end
     end
@@ -107,6 +120,11 @@ end
 ---@param book_path string
 ---@return integer | nil grimmory_id
 function GrimmorySynchronize:associateBook(book_path)
+    if not self.doc_metadata:hasIdentifier(book_path) then
+        logger:info("No ISBN or ASIN in the file, cannot search Grimmory for it:", book_path)
+        return nil
+    end
+
     for book in self.api:getBooks() do
         if self.doc_metadata:isBook(book_path, book) then
             local ok = self.repository:upsertBook(book_path, book.id)
@@ -147,8 +165,6 @@ function GrimmorySynchronize:refreshBook(book_path, book_id, grimmory_id)
 
     local temp_partial_md5 = Fingerprint.partialMD5(temp_path)
     local book_partial_md5 = Fingerprint.partialMD5(book_path)
-
-
     local backup_path = book_path .. ".bak"
 
     if util.fileExists(backup_path) then
@@ -203,9 +219,9 @@ function GrimmorySynchronize:refreshBook(book_path, book_id, grimmory_id)
 end
 
 ---@param book Book
+---@param known_download_path string | nil getBookDownloadPath(book), if already known
 ---@return string download_path
 ---@return boolean is_downloaded
----@param known_download_path string | nil getBookDownloadPath(book), if already known
 function GrimmorySynchronize:pullBook(book, on_download_progress, known_download_path)
     local book_exists = false
     local is_downloaded = false
@@ -342,6 +358,12 @@ function GrimmorySynchronize:removeBook(book_path)
     self.doc_metadata:purge(book_path)
 end
 
+---@return boolean
+function GrimmorySynchronize:isOpenBook(path)
+    local ui = self.reading_progress_manager and self.reading_progress_manager.ui
+    return ui ~= nil and ui.document ~= nil and ui.document.file == path
+end
+
 function GrimmorySynchronize:pullBooks(callback)
     if not self.settings:getDownloadsBooks() then
         logger:info("Book download skipped because feature is disabled")
@@ -372,8 +394,17 @@ function GrimmorySynchronize:pullBooks(callback)
     -- on the device yet (so downloads can count "3 of 6")
     local on_device = {}
     local to_download = {}
+    local listed_ids = {}
+    local listed_count = 0
+    local expected_count = nil
     for book, element_count, total_books in self.api:getBooks() do
         stage(callback, "check", element_count, total_books)
+
+        expected_count = total_books
+        if not listed_ids[tostring(book.id)] then
+            listed_ids[tostring(book.id)] = true
+            listed_count = listed_count + 1
+        end
 
         if self:isTargetBook(book) then
             seen_grimmory_ids[tostring(book.id)] = true
@@ -451,6 +482,14 @@ function GrimmorySynchronize:pullBooks(callback)
     logger:dbg("Checking existing books on disk in download directory")
     stage(callback, "cleanup")
 
+    -- Books missing from the list count as gone below.  Not when the list
+    -- itself is empty or incomplete (e.g. the server's library is not
+    -- mounted, or books were added while it was read).
+    local is_list_complete = listed_count > 0 and listed_count >= (tonumber(expected_count) or 0)
+    if not is_list_complete then
+        logger:warn("Book list empty or incomplete, not removing any books:", listed_count, "of", expected_count)
+    end
+
     -- Iterate through books in download directory and
     -- remove when not in the `seen_books` set
     util.findFiles(
@@ -459,6 +498,16 @@ function GrimmorySynchronize:pullBooks(callback)
             local ok, result = pcall(function()
                 if path:match("%.sdr/") then
                     -- Ignore sidecar directory
+                    return
+                end
+
+                if PartialFile.isPartial(path) then
+                    -- Left behind by a download that was stopped
+                    PartialFile.removeStale(path)
+                    return
+                end
+
+                if not is_list_complete then
                     return
                 end
 
@@ -485,6 +534,10 @@ function GrimmorySynchronize:pullBooks(callback)
                 logger:dbg("Book removed from upstream:", path)
 
                 if self.settings:getDownloadRemoveBooks() then
+                    if self:isOpenBook(path) then
+                        logger:info("Being read, not removed now:", path)
+                        return
+                    end
                     self:removeBook(path)
                 else
                     -- Even if we don't remove the book we should remove it
