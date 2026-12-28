@@ -4,6 +4,7 @@ local md5 = require("ffi/sha2").md5
 
 local Fingerprint = require("grimmory/fingerprint")
 local GrimmoryLogger = require("grimmory/logger")
+local ServerErrors = require("grimmory/server_errors")
 
 local logger = GrimmoryLogger:new()
 
@@ -132,7 +133,7 @@ function ReadingProgressManager:getCredentials()
     -- Get recent progress records
     local credentials_ok, koreader_auth_id, koreader_auth_secret = self.api:getKoreaderCredentials()
 
-    if not credentials_ok then
+    if not credentials_ok or not koreader_auth_id or not koreader_auth_secret then
         logger:err("Failed to get koreader sync credentials")
         return nil, nil
     end
@@ -168,7 +169,7 @@ function ReadingProgressManager:pushRemoteProgress(progress)
         progress.end_xpointer or progress.end_page
     )
 
-    if not ok and code ~= 404 then
+    if not ok and not ServerErrors.isBookNotFound(result) then
         -- Maybe the credentials changed: fetch them again next time (not for
         -- a book Grimmory does not have)
         self.koreader_auth_id = nil
@@ -227,7 +228,7 @@ function ReadingProgressManager:getRemoteProgressForBook(book_path)
     local source_id = progress.device_id or ""
 
     local xpointer = nil
-    local page = tonumber(progress.progress, 10)
+    local page = tonumber(progress.progress or "", 10)
 
     if page == nil then
         xpointer = progress.progress

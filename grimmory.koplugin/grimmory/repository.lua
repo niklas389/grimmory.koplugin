@@ -392,9 +392,6 @@ function GrimmoryLocalRepository:findBooksByGrimmoryId(grimmory_id)
     return true, books
 end
 
---- Local paths of all books linked to Grimmory, by Grimmory ID, in one query.
---- The files are not checked; callers check the ones they show.
----@return { [string]: string[] } paths
 --- The Grimmory book of another local record of the same file path (e.g. a
 --- copy downloaded again after the book was replaced in Grimmory).
 ---@param book_id integer The record not to take
@@ -457,6 +454,9 @@ function GrimmoryLocalRepository:setGrimmoryId(book_id, grimmory_id)
     return ok
 end
 
+--- Local paths of all books linked to Grimmory, by Grimmory ID, in one query.
+--- The files are not checked; callers check the ones they show.
+---@return { [string]: string[] } paths
 function GrimmoryLocalRepository:getGrimmoryBookPaths()
     local ok, paths = with_database(
         self.database_path,
@@ -521,24 +521,6 @@ function GrimmoryLocalRepository:insertSession(book_id)
     end
 
     return true, session_id
-end
-
----@param session_id number
----@param event_type ReadingSessionEventType
----@param current_page number
----@param page_count number
----@param xpointer string | nil
-function GrimmoryLocalRepository:insertBookEvent(session_id, event_type, current_page, page_count, xpointer)
-    self:insertBookEvents({
-        {
-            session_id = session_id,
-            created_at = os.time(),
-            event_type = event_type,
-            current_page = current_page,
-            page_count = page_count,
-            xpointer = xpointer,
-        },
-    })
 end
 
 --- Several events at once: one connection and one transaction (one write
@@ -700,7 +682,7 @@ function GrimmoryLocalRepository:getPendingSessionEvents(book_id)
                     e.created_at > COALESCE(bss.last_synced_at, 0)
                     AND
                     b.id = ?
-                ORDER BY b.id ASC, e.created_at ASC
+                ORDER BY b.id ASC, e.created_at ASC, e.id ASC
             ]])
 
             stmt:bind(book_id)

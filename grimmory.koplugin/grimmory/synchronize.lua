@@ -1,5 +1,6 @@
 
 local GrimmoryLogger = require("grimmory/logger")
+local ServerErrors = require("grimmory/server_errors")
 local SyncEvents = require("grimmory/sync/events")
 
 local logger = GrimmoryLogger:new()
@@ -113,6 +114,30 @@ function GrimmorySynchronize:synchronizeBookProgress(book_path, callback, smart,
     end
 end
 
+--- Ask Grimmory for the linked book.  When it does not have it any more
+--- (deleted, or replaced by a new upload), link the file to its new book, if
+--- that is known here.
+---@return integer | nil grimmory_id nil: not linked (any more)
+---@return table | nil detail The book's details, if they could be loaded
+function GrimmorySynchronize:loadLinkedBook(book_id, book_path, grimmory_id)
+    for _ = 1, 2 do
+        local ok, detail = self.api:getAppBookDetail(grimmory_id)
+        if ok then
+            return grimmory_id, detail
+        elseif not ServerErrors.isBookNotFound(detail) then
+            logger:err("Could not load book information:", grimmory_id, detail)
+            return grimmory_id, nil
+        end
+
+        grimmory_id = self:relinkGoneBook(book_id, book_path, grimmory_id)
+        if grimmory_id == nil then
+            return nil, nil
+        end
+    end
+
+    return grimmory_id, nil
+end
+
 function GrimmorySynchronize:synchronizeBook(book_path, refresh_book, callback)
     if not self:checkForHealthyServer() then
         error("Cannot connect to valid server")
@@ -123,6 +148,11 @@ function GrimmorySynchronize:synchronizeBook(book_path, refresh_book, callback)
 
     if not book_ok or not book_id then
         error("Could not track book")
+    end
+
+    local detail = nil
+    if grimmory_id ~= nil then
+        grimmory_id, detail = self:loadLinkedBook(book_id, book_path, grimmory_id)
     end
 
     -- What happened, for the summary shown afterwards
@@ -151,6 +181,7 @@ function GrimmorySynchronize:synchronizeBook(book_path, refresh_book, callback)
             logger:info("Found book in Grimmory:", book_path)
             result.linked = true
             result.newly_linked = true
+            grimmory_id, detail = self:loadLinkedBook(book_id, book_path, grimmory_id)
         else
             logger:warn("Unable to locate book in Grimmory:", book_path)
         end
@@ -159,8 +190,7 @@ function GrimmorySynchronize:synchronizeBook(book_path, refresh_book, callback)
     -- Title, authors, series, ... from Grimmory
     if grimmory_id and self.settings:getSyncBookInfo() then
         stage(callback, "book-info-one")
-        local detail_ok, detail = self.api:getAppBookDetail(grimmory_id)
-        if detail_ok then
+        if detail then
             result.info_changed = self:applyBookInfo(book_path, {
                 title = detail.title,
                 authors = detail.authors,
@@ -171,7 +201,6 @@ function GrimmorySynchronize:synchronizeBook(book_path, refresh_book, callback)
                 description = detail.description or "",
             }, callback)
         else
-            logger:err("Could not load book information:", grimmory_id, detail)
             result.info_failed = true
         end
     end
@@ -185,7 +214,7 @@ function GrimmorySynchronize:synchronizeBook(book_path, refresh_book, callback)
         local push_ok, pushed = pcall(self.pushBookAnnotations, self, book_path, grimmory_id)
         if push_ok then
             result.annotations_pushed = pushed
-            if pushed.failed > 0 then
+            if pushed.failed > 0 or pushed.book_gone then
                 result.annotations_failed = true
             end
         else
@@ -194,11 +223,15 @@ function GrimmorySynchronize:synchronizeBook(book_path, refresh_book, callback)
         end
 
         logger:info("Pulling book annotations:", book_path)
-        local pull_ok, pulled = pcall(self.pullBookAnnotations, self, book_path, grimmory_id)
-        if pull_ok and pulled then
-            result.annotations_pulled = pulled
-        elseif not pull_ok then
+        local pull_ok, pulled, pull_failed = pcall(
+            self.pullBookAnnotations, self, book_path, grimmory_id,
+            detail ~= nil and not (push_ok and pushed.book_gone))
+        if not pull_ok then
             logger:err("Failed pulling annotations:", book_path, "-", pulled)
+            result.annotations_failed = true
+        elseif pulled then
+            result.annotations_pulled = pulled
+        elseif pull_failed then
             result.annotations_failed = true
         end
     elseif grimmory_id then

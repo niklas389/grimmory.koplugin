@@ -380,7 +380,9 @@ function Grimmory:onAnnotationsModified(annotation_info)
 
     -- Every change (new, changed, deleted) is pushed by the next sync that
     -- gets through, see Grimmory:onGrimmorySync
-    if self.settings:getSyncAnnotations() and self.ui and self.ui.document and self.ui.document.file then
+    -- (not for files that are never Grimmory books, e.g. a .txt)
+    if self.settings:getSyncAnnotations() and self.ui and self.ui.document and self.ui.document.file
+        and GrimmoryAPI.isGrimmoryFormat(self.ui.document.file) then
         self.settings:markPendingSync(self.ui.document.file, "annotations")
     end
 

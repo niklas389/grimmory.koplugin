@@ -199,7 +199,7 @@ All under **Tools** -> **Grimmory**.  Defaults in brackets.
 | Download Sources | Everything | **Everything**, or choose **Shelves**, **Libraries**, **Magic Shelves** and **Series** (series are added in the library browser). |
 | Smart Download for Series | off | **Off**, **Series Being Read** or **Only Chosen Series**; **Books Ahead** (1) and **Comics / Manga Ahead** (3) set how many unread volumes are kept after the one being read. |
 | Download Folder | `grimmory` in KOReader's folder | Where downloaded books are saved. |
-| Delete Books No Longer in Sources | off | Delete downloaded books that are no longer in a download source.  When off, they only leave their Grimmory collections. |
+| Delete Books No Longer in Sources | off | Delete downloaded books that are no longer in a download source.  When off, they only leave their Grimmory collections.  The book being read is not deleted, and nothing is when Grimmory's book list is empty or incomplete. |
 
 ### Library Browser
 

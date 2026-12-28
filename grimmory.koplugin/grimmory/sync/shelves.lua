@@ -14,11 +14,10 @@ local stage = SyncEvents.stage
 ---@class GrimmorySynchronizeMethods
 local GrimmorySynchronize = {}
 
----@param book Book
----@return boolean
 --- Whether the sync should download / keep this book: it is in one of the
 --- download sources, or was downloaded from the library browser.
 ---@param book Book
+---@return boolean
 function GrimmorySynchronize:isTargetBook(book)
     if not book.primary_file or not book.primary_file.filename then
         return false
@@ -27,10 +26,10 @@ function GrimmorySynchronize:isTargetBook(book)
     return self.settings:isKeptBook(book.id) or self:isInDownloadSources(book)
 end
 
----@param book Book
----@return boolean
 --- Whether the book is in a download source (everything, or a chosen
 --- library, series, shelf or magic shelf).
+---@param book Book
+---@return boolean
 function GrimmorySynchronize:isInDownloadSources(book)
     if self.settings:getDownloadEverything() then
         return true
@@ -79,6 +78,11 @@ function GrimmorySynchronize:loadMagicShelfBookIds()
             self.magic_shelf_book_ids[tostring(id)] = true
         end
     end
+end
+
+--- KOReader's own collection ("favorites"), which it expects to exist
+local function isDefaultCollection(name)
+    return name == ReadCollection.default_collection_name
 end
 
 function GrimmorySynchronize:synchronizeShelves(callback)
@@ -149,7 +153,13 @@ function GrimmorySynchronize:synchronizeShelves(callback)
 
                 -- This collection exists as a shelf so we should update it
                 -- if there's anything that needs to change.
-                if shelf_name:lower() ~= collection_name:lower() then
+                if shelf_name:lower() == collection_name:lower() then
+                    logger:dbg("Collection matches shelf:", collection_name)
+                elseif isDefaultCollection(collection_name) or ReadCollection.coll[shelf_name] then
+                    -- KOReader's favorites keep their name, and a collection
+                    -- that has the new name already must not be overwritten
+                    logger:info("Collection keeps its name:", collection_name, "- shelf:", shelf_name)
+                else
                     -- This collection has been renamed!
                     logger:info("Renaming collection to match shelf name:", collection_name, ";", shelf_name)
 
@@ -249,7 +259,7 @@ function GrimmorySynchronize:removeEmptyShelves(callback)
         local shelf_id = collection_settings.connectorId
         local books = ReadCollection:getOrderedCollection(collection_name)
 
-        if shelf_id and #books == 0 then
+        if shelf_id and #books == 0 and not isDefaultCollection(collection_name) then
             -- This is a grimmory shelf and is empty
             logger:info("Removing empty shelf:", collection_name)
 

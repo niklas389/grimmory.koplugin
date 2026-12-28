@@ -348,7 +348,7 @@ function LibraryBrowser:downloadBook(screen, open_after)
 
     if self.is_sync_running() then
         UIManager:show(InfoMessage:new({
-            text = _("A sync is running. Please try again when it has finished."),
+            text = _("A sync or download is running. Please try again when it has finished."),
             timeout = 3,
         }))
         return
@@ -361,6 +361,7 @@ function LibraryBrowser:downloadBook(screen, open_after)
     self:show()
 
     self.executor:background(function(run)
+        self.set_downloading(true)
         local run_ok, ok, result = pcall(run, function(report)
             return self.synchronizer:downloadLibraryBook(book.id, function(bytes, total)
                 report({ download_bytes = bytes, download_total = total })
@@ -377,6 +378,7 @@ function LibraryBrowser:downloadBook(screen, open_after)
             self:updateDownloadProgress(screen)
         end)
 
+        self.set_downloading(false)
         screen.downloading = false
         self.download_widgets = nil
 
@@ -405,7 +407,7 @@ function LibraryBrowser:downloadBook(screen, open_after)
         pcall(ReadCollection._read, ReadCollection)
         UIManager:broadcastEvent(Event:new("RefreshContent"))
 
-        if open_after then
+        if open_after and not self.closed then
             self:openBook(result)
         else
             self.dialog_manager:notify(T(_("Grimmory: downloaded “%1”"), book.title), 3)

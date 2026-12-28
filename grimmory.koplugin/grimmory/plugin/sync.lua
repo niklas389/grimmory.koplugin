@@ -95,7 +95,7 @@ function Grimmory:refreshUI()
 
     if self.ui.annotation then
         -- Refresh annotations for any open document
-        self.ui.annotation.annotations = settings:readSetting("annotations")
+        self.ui.annotation.annotations = settings:readSetting("annotations") or self.ui.annotation.annotations
         pcall(self.ui.annotation.updateAnnotations, self.ui.annotation, true, true)
     end
 
@@ -103,8 +103,6 @@ function Grimmory:refreshUI()
     self.ui:reloadDocument()
 end
 
----@param verbose boolean
----@param book_path string|nil Only synchronize this book
 --- Summary of a one book sync / reload from Grimmory
 ---@param result table From the "book-sync-result" progress event
 function Grimmory:describeBookSync(book_path, refresh_book, result, counts)
@@ -196,6 +194,9 @@ function Grimmory:describeBookSync(book_path, refresh_book, result, counts)
     if #annotation_parts > 0 then
         add(T(_("Highlights and notes: %1"), table.concat(annotation_parts, ", ")))
     end
+    if (pushed.refused or 0) > 0 then
+        add(T(_("%1 highlights not accepted by the server"), pushed.refused))
+    end
     if result.annotations_failed then
         add(_("Highlights and notes could not be fully synced"))
     end
@@ -207,6 +208,8 @@ function Grimmory:describeBookSync(book_path, refresh_book, result, counts)
     return table.concat(lines, "\n")
 end
 
+---@param verbose boolean
+---@param book_path string|nil Only synchronize this book
 ---@param refresh_book boolean|nil
 ---@param options table|nil { allow_enable_wifi, notify, progress_only, smart }
 ---  allow_enable_wifi: set to false to never turn on WiFi for this sync.
@@ -269,6 +272,9 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book, options)
                 if options.notify then
                     self.dialog_manager:notify(_("Grimmory: another sync is running, sent later"), 3)
                 end
+            end
+            if verbose and (self.is_synchronizing or Shared.sync_in_progress) then
+                self.dialog_manager:notify(_("Grimmory: a sync or download is already running"), 3)
             end
             return
         end
@@ -500,8 +506,8 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book, options)
                 self.settings:clearPendingSync(book_path, "annotations")
             end
         else
-            -- All books' progress was sent (failed books are marked by now)
-            self.settings:setPendingSyncPush(false)
+            -- All books' progress was sent, or some is to be tried again
+            self.settings:setPendingSyncPush(progress_error_count > 0 or session_error_count > 0)
         end
 
         if options.pending_only then
@@ -551,7 +557,7 @@ function Grimmory:onGrimmorySync(verbose, book_path, refresh_book, options)
         end
         if #info_updated_paths > 0 then
             UIManager:broadcastEvent(Event:new("BookMetadataChanged"))
-            if self.ui and self.ui.file_chooser and #info_updated_paths > 0 then
+            if self.ui and self.ui.file_chooser then
                 self.ui.file_chooser:refreshPath()
             end
         end
